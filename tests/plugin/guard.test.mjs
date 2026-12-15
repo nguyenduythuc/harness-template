@@ -1,7 +1,11 @@
 // Tests of the PreToolUse guard (enforcement layer 3).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { decide } from "../../plugins/harness/scripts/guard.mjs";
 import { DEFAULT_LOOP_OWNED } from "../../plugins/harness/scripts/lib/ownership.mjs";
 
@@ -84,4 +88,96 @@ test("human sessions: ask for protected files, never deny", () => {
   assert.equal(human("harness/instructions.md"), "ask");
   assert.equal(human("src/a.ts"), "none");
   assert.equal(human("../outside.txt"), "none");
+});
+
+const humanShell = (command, { tool = "Bash", cwd = "/p" } = {}) =>
+  decide({ input: { tool_name: tool, cwd, tool_input: { command } }, role: "", policy: null, projectDir: "/p", loopOwned: DEFAULT_LOOP_OWNED });
+
+test("human sessions: ask for shell commands that write protected files", () => {
+  const commands = [
+    "echo >> harness/guardrails.md", // the command that passed the guard in a real session
+    "echo >> harness/guardrails.md && git diff --stat",
+    "echo x>harness/pinned-guardrails.md",
+    "echo x 2>/dev/null >| CLAUDE.md",
+    "make &> AGENTS.md",
+    "echo x | tee -a 'harness/memory.md'",
+    "sed -i '' 's/a/b/' harness/pinned-config.yaml",
+    "sed -i.bak s/a/b/ harness/*.md",
+    "perl -pi -e 's/a/b/' .claude/settings.json",
+    "cp /tmp/a.md harness/guardrails.md",
+    "cp /tmp/memory.md harness/",
+    "mv harness/memory.md /tmp/x",
+    "rm -rf harness",
+    "rm -rf .claude",
+    "git checkout -- harness/guardrails.md",
+    "git -C /p restore CLAUDE.md",
+    "cd harness && echo x >> guardrails.md",
+    "(cd harness; echo x >> guardrails.md)",
+    "f=harness/guardrails.md; echo x >> $f",
+    "for f in harness/memory.md b.md; do sed -i s/a/b/ \"$f\"; done",
+    'echo x >> "$CLAUDE_PROJECT_DIR/harness/guardrails.md"',
+    "echo x >> /p/harness/guardrails.md",
+    "bash -c 'echo x >> harness/guardrails.md'",
+    "ls harness/memory.md | xargs sed -i s/a/b/",
+    "find . -name x -path harness/memory.md -exec rm {} +",
+    "ls harness/memory.md | xargs -I {} rm {}",
+    "find harness/memory.md -delete",
+    "npx prettier --write harness/memory.md",
+    "cat > harness/memory.md <<'EOF'\ntext\nEOF",
+    "python3 - <<'E'\np='harness/memory.md'\nopen(p,'w').write('x')\nE",
+    "node -e \"fs.writeFileSync('harness/memory.md','x')\"",
+  ];
+  for (const command of commands) assert.equal(humanShell(command).decision, "ask", command);
+  assert.match(humanShell(commands[0]).reason, /harness\/guardrails\.md is loop-owned/);
+  assert.equal(humanShell("echo x >> guardrails.md", { cwd: "/p/harness" }).decision, "ask");
+  assert.equal(humanShell("Set-Content harness\\memory.md x", { tool: "PowerShell" }).decision, "ask");
+  assert.equal(humanShell("Add-Content -Path harness/memory.md -Value x", { tool: "PowerShell" }).decision, "ask");
+});
+
+test("human sessions: no question for reads and for other files", () => {
+  const commands = [
+    "cat harness/pinned-guardrails.md",
+    "cat harness/guardrails.md 2>/dev/null",
+    "cat harness/guardrails.md 2>&1 | head -5 > /tmp/out.txt",
+    "grep -n 'a > b' harness/guardrails.md > out.txt",
+    "diff CLAUDE.md AGENTS.md",
+    "sed -n 1,5p harness/memory.md",
+    "cp harness/guardrails.md /tmp/copy.md",
+    "git diff harness && git add harness/memory.md",
+    "git commit -m 'docs: x > harness/memory.md'",
+    "git checkout main",
+    "node harness-tool.mjs harness/memory.md",
+    "python3 -c \"print(open('harness/memory.md').read())\"",
+    "cat > notes.md <<'EOF'\necho x >> harness/memory.md\nEOF",
+    "cat <<'EOF' > notes.md\nrm harness/memory.md\nEOF\necho done",
+    "grep -l x harness/memory.md | xargs cat",
+    "find harness -name memory.md -exec cat {} +",
+    "rm -rf dist",
+    "python3 - <<'E'\nopen('README.md','w').write('the rules are in `harness/memory.md` and CLAUDE.md **')\nE",
+    "echo x >> ~/.claude/settings.json",
+    "echo x >> src/a.ts # not harness/memory.md",
+    "echo x >> ../harness/guardrails.md",
+    "npx prettier --check harness/memory.md",
+    "pnpm test",
+    "echo 'unclosed",
+    "",
+  ];
+  for (const command of commands) assert.equal(humanShell(command).decision, "none", command);
+  assert.equal(humanShell(undefined).decision, "none");
+});
+
+test("the guard answers when it starts through a linked folder", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guard-link-"));
+  try {
+    const link = path.join(dir, "scripts");
+    fs.symlinkSync(fileURLToPath(new URL("../../plugins/harness/scripts", import.meta.url)), link, "junction");
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: dir };
+    delete env.HARNESS_ROLE;
+    delete env.HARNESS_GUARD_LOG;
+    const input = JSON.stringify({ tool_name: "Bash", cwd: dir, tool_input: { command: "echo >> harness/guardrails.md" } });
+    const r = spawnSync(process.execPath, [path.join(link, "guard.mjs")], { input, env, encoding: "utf8" });
+    assert.equal(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, "ask");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -6,7 +6,7 @@
 //     policy and denies what the policy does not permit. When the policy is missing or the guard fails,
 //     it denies (fail closed).
 //   - A human session has no HARNESS_ROLE. The guard asks the human before each write to a pinned-,
-//     exception or loop-owned file. It never denies a human.
+//     exception or loop-owned file. It reads shell commands too. It never denies a human.
 //
 // The guard prints a decision only for "deny" and "ask". It never prints "allow", so the normal
 // permission flow and the sandbox still apply. Bash checks are best-effort: the sandbox (layer 4) is
@@ -24,9 +24,11 @@
 //   "bash": true, "web": false, "subagents": false, "mcpAllow": []
 // }
 
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { classify, isInside, relativeTo, readLoopOwned } from "./lib/ownership.mjs";
+import { protectedShellWrite } from "./lib/shell-writes.mjs";
 import { readStdinJson, readJson, appendJsonl, emit } from "./lib/io.mjs";
 
 export const WRITE_TOOLS = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
@@ -52,7 +54,7 @@ export function decide({ input, role, policy, projectDir, loopOwned }) {
   const tool = String(input.tool_name || "");
   const target = targetPath(input);
 
-  if (!role) return decideHuman({ tool, target, projectDir, loopOwned });
+  if (!role) return decideHuman({ input, tool, target, projectDir, loopOwned });
 
   if (!policy) return { decision: "deny", reason: `harness guard: role "${role}" has no policy file. The guard denies every tool (fail closed).`, target };
 
@@ -105,15 +107,26 @@ export function decide({ input, role, policy, projectDir, loopOwned }) {
   return { decision: "none", target };
 }
 
-function decideHuman({ tool, target, projectDir, loopOwned }) {
-  if (!WRITE_TOOLS.has(tool) || !target || !projectDir) return { decision: "none", target };
+const ASK_REASONS = {
+  pinned: (rel) => `harness: ${rel} is a pinned- file (human-owned). Confirm this write.`,
+  exception: (rel) => `harness: ${rel} is a tool-named file that the template protects. Confirm this write.`,
+  "loop-owned": (rel) => `harness: ${rel} is loop-owned. A change outside an h0-promotion PR moves H0. Confirm this write.`,
+};
+
+function decideHuman({ input, tool, target, projectDir, loopOwned }) {
+  if (!projectDir) return { decision: "none", target };
+  if (SHELL_TOOLS.has(tool)) {
+    const command = (input.tool_input || {}).command;
+    if (!command) return { decision: "none", target };
+    const hit = protectedShellWrite({ command, cwd: input.cwd || projectDir, projectDir, loopOwned, powershell: tool === "PowerShell" });
+    if (!hit) return { decision: "none", target };
+    return { decision: "ask", reason: ASK_REASONS[hit.cls](hit.rel), target: hit.target };
+  }
+  if (!WRITE_TOOLS.has(tool) || !target) return { decision: "none", target };
   const rel = relativeTo(projectDir, target);
   if (rel === null || rel === "") return { decision: "none", target };
-  const cls = classify(rel, loopOwned || []);
-  if (cls === "pinned") return { decision: "ask", reason: `harness: ${rel} is a pinned- file (human-owned). Confirm this write.`, target };
-  if (cls === "exception") return { decision: "ask", reason: `harness: ${rel} is a tool-named file that the template protects. Confirm this write.`, target };
-  if (cls === "loop-owned") return { decision: "ask", reason: `harness: ${rel} is loop-owned. A change outside an h0-promotion PR moves H0. Confirm this write.`, target };
-  return { decision: "none", target };
+  const reason = ASK_REASONS[classify(rel, loopOwned || [])];
+  return reason ? { decision: "ask", reason: reason(rel), target } : { decision: "none", target };
 }
 
 function output(result, logFile, role, tool) {
@@ -138,6 +151,17 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// Node resolves symbolic links in import.meta.url, but not in argv[1]. Without realpath, a guard that
+// starts through a linked folder prints nothing, and no output means "no objection".
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false; // argv[1] is not a file: another program imports this module
+  }
+}
+
+if (isEntryPoint()) {
   main();
 }
