@@ -1,7 +1,7 @@
 {
   "name": "harness",
   "displayName": "Harness Template",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Scaffold a measured execution harness into a project, guard the owner rules, and run the doctor.",
   "author": {
     "name": "Nguyễn Duy Thức"
